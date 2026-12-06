@@ -1,0 +1,4 @@
+PySide6-Essentials>=6.8,<7
+PyAudioWPatch>=0.2.12.7,<0.3
+keyring>=25,<26
+websocket-client>=1.8,<2
