@@ -17,17 +17,23 @@ import wave
 
 _OUTPUT_RATE = 16_000
 STREAM_SAMPLE_RATE = 24_000
+MAX_WAV_SECONDS = 30.0
 _FRAME_MS = 20
 _PREROLL_FRAMES = 10
 _TRIGGER_FRAMES = 2
 _MIN_VOICE_FRAMES = 5
-_END_SILENCE_FRAMES = 17
+_QUIET_PAUSE_FRAMES = 11
+_MAX_PAUSE_FRAMES = 13
 _KEEP_SILENCE_FRAMES = 4
 _PREVIEW_FRAMES = 1000 // _FRAME_MS
 
 
 class CaptureError(RuntimeError):
     """A device or audio setup error that can be shown to the user."""
+
+    def __init__(self, message: str, *, recoverable: bool = False) -> None:
+        super().__init__(message)
+        self.recoverable = recoverable
 
 
 @dataclass(frozen=True)
@@ -72,7 +78,7 @@ def list_devices() -> list[AudioDevice]:
                     is_default=info["index"] == default,
                 ))
     except OSError as exc:
-        raise CaptureError("无法读取 Windows 音频设备，请检查 Windows Audio 服务。") from exc
+        raise CaptureError("无法读取 Windows 音频设备，请检查 Windows Audio 服务。", recoverable=True) from exc
 
     return sorted(devices, key=lambda device: (
         device.kind != "loopback", not device.is_default, device.name.casefold(),
@@ -134,7 +140,8 @@ class _PhraseSegmenter:
         on_preview_discard: Callable[[], None] | None = None,
     ):
         self._threshold = threshold
-        self._max_frames = round(max_seconds * 1000 / _FRAME_MS)
+        self._quiet_level = max(1, threshold // 2)
+        self._max_frames = round(max_seconds * 1000 / _FRAME_MS) if on_stream_frame is None else None
         self._on_stream_frame = on_stream_frame
         self._on_stream_commit = on_stream_commit
         self._on_preview_chunk = on_preview_chunk
@@ -149,9 +156,10 @@ class _PhraseSegmenter:
         self._trigger = 0
         self._voiced = 0
         self._trailing_silence = 0
+        self._quiet_frames = 0
         self._stream_started = False
 
-    def _finish(self, *, continuous: bool = False) -> bytes | None:
+    def _finish(self, *, continuous: bool = False, keep_preroll: bool = False) -> bytes | None:
         wav = None
         if self._on_stream_commit:
             if self._stream_started:
@@ -159,7 +167,9 @@ class _PhraseSegmenter:
         elif self._active and self._voiced >= _MIN_VOICE_FRAMES:
             end = len(self._active) - max(0, self._trailing_silence - _KEEP_SILENCE_FRAMES)
             wav = _to_wav(b"".join(self._active[:end]))
+        preroll = self._preroll if keep_preroll else ()
         self.reset()
+        self._preroll.extend(preroll)
         if continuous:
             self._active = []
         return wav
@@ -178,9 +188,10 @@ class _PhraseSegmenter:
                 self._on_preview_discard()
 
     def feed(self, frame: bytes) -> bytes | None:
-        voice = audioop.rms(frame, 2) >= self._threshold
+        rms = audioop.rms(frame, 2)
+        voice = rms >= self._threshold
+        self._preroll.append(frame)
         if self._active is None:
-            self._preroll.append(frame)
             self._trigger = self._trigger + 1 if voice else 0
             if self._trigger >= _TRIGGER_FRAMES:
                 self._active = list(self._preroll)
@@ -188,12 +199,14 @@ class _PhraseSegmenter:
                 self._voiced = self._trigger
             return None
 
-        self._active.append(frame)
+        if not self._stream_started:
+            self._active.append(frame)
         if voice:
             self._voiced += 1
             self._trailing_silence = 0
         else:
             self._trailing_silence += 1
+        self._quiet_frames = self._quiet_frames + 1 if rms < self._quiet_level else 0
 
         if self._on_stream_frame:
             if self._stream_started:
@@ -201,10 +214,11 @@ class _PhraseSegmenter:
             elif self._voiced >= _MIN_VOICE_FRAMES:
                 self._stream_started = True
                 self._on_stream_frame(b"".join(self._active))
+                self._active.clear()
 
-        if self._trailing_silence >= _END_SILENCE_FRAMES:
-            return self._finish()
-        if len(self._active) >= self._max_frames:
+        if self._quiet_frames >= _QUIET_PAUSE_FRAMES or self._trailing_silence >= _MAX_PAUSE_FRAMES:
+            return self._finish(keep_preroll=True)
+        if self._max_frames is not None and len(self._active) >= self._max_frames:
             return self._finish(continuous=voice)
         if (
             self._on_preview_chunk is not None and not self._preview_sent and voice
@@ -223,18 +237,20 @@ def capture_audio(
     stop_event: Event,
     *,
     threshold: int = 240,
-    max_chunk_seconds: float = 3.0,
+    max_chunk_seconds: float = MAX_WAV_SECONDS,
     expected_name: str | None = None,
+    expected_kind: Literal["loopback", "microphone"] | None = None,
     on_stream_frame: Callable[[bytes], None] | None = None,
     on_stream_commit: Callable[[], None] | None = None,
     on_preview_chunk: Callable[[bytes], None] | None = None,
     on_preview_discard: Callable[[], None] | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> None:
-    """Run on a worker and queue callback data quickly. WAV previews precede a final or discard."""
+    """Capture pause-delimited phrases. The WAV safety cap doesn't split live streams."""
     if not 1 <= threshold <= 32_767:
         raise CaptureError("静音阈值必须在 1 到 32767 之间。")
-    if not 1 <= max_chunk_seconds <= 10:
-        raise CaptureError("分段时长必须在 1 到 10 秒之间。")
+    if not 1 <= max_chunk_seconds <= MAX_WAV_SECONDS:
+        raise CaptureError("批量音频安全上限必须在 1 到 30 秒之间。")
     live = on_stream_frame is not None and on_stream_commit is not None
     if (on_stream_frame is None) != (on_stream_commit is None) or live == (on_chunk is not None):
         raise ValueError("Provide a WAV callback or both live stream callbacks.")
@@ -255,7 +271,7 @@ def capture_audio(
         finally:
             segmenter.discard()
 
-    _capture_device(device_index, stop_event, expected_name, consume)
+    _capture_device(device_index, stop_event, expected_name, expected_kind, on_ready, consume)
 
 
 def capture_pcm(
@@ -264,15 +280,17 @@ def capture_pcm(
     stop_event: Event,
     *,
     expected_name: str | None = None,
+    expected_kind: Literal["loopback", "microphone"] | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> None:
     """Send 20 ms of 16 kHz mono PCM at a time. The receiver segments speech."""
     def consume(stream, packets, rate, channels, _last_dropped):
         _consume_pcm(stream, packets, _PcmConverter(rate, channels), on_pcm, stop_event)
 
-    _capture_device(device_index, stop_event, expected_name, consume)
+    _capture_device(device_index, stop_event, expected_name, expected_kind, on_ready, consume)
 
 
-def _capture_device(device_index, stop_event, expected_name, consume) -> None:
+def _capture_device(device_index, stop_event, expected_name, expected_kind, on_ready, consume) -> None:
     if stop_event.is_set():
         return
     backend = _load_backend()
@@ -297,12 +315,14 @@ def _capture_device(device_index, stop_event, expected_name, consume) -> None:
         with backend.PyAudio() as audio:
             host = audio.get_host_api_info_by_type(backend.paWASAPI)
             info = audio.get_device_info_by_index(device_index)
+            kind = "loopback" if info.get("isLoopbackDevice") else "microphone"
             if (
                 info["hostApi"] != host["index"]
                 or info["maxInputChannels"] < 1
                 or (expected_name is not None and info["name"] != expected_name)
+                or (expected_kind is not None and expected_kind != kind)
             ):
-                raise CaptureError("选中的音频设备已变化，请刷新设备列表后重新选择。")
+                raise CaptureError("选中的音频设备已变化。", recoverable=True)
             rate = round(info["defaultSampleRate"])
             channels = info["maxInputChannels"]
             stream = audio.open(
@@ -317,13 +337,16 @@ def _capture_device(device_index, stop_event, expected_name, consume) -> None:
             )
             try:
                 stream.start_stream()
+                if on_ready is not None and not stop_event.is_set():
+                    on_ready()
                 consume(stream, packets, rate, channels, lambda: dropped_through)
             finally:
                 stream.close()
     except OSError as exc:
         if not stop_event.is_set():
             raise CaptureError(
-                "无法打开或读取选中的音频设备，请检查设备连接、麦克风权限及独占模式，然后刷新列表。"
+                "无法打开或读取选中的音频设备，请检查设备连接、麦克风权限及独占模式。",
+                recoverable=True,
             ) from exc
 
 
@@ -340,7 +363,7 @@ def _consume_pcm(stream, packets, converter, on_pcm, stop_event) -> None:
             if stop_event.is_set():
                 return
             if not stream.is_active():
-                raise CaptureError("音频设备停止了，请刷新设备列表并重新开始。")
+                raise CaptureError("音频设备停止了。", recoverable=True)
             # A loopback with no playback may withhold callbacks. Preserve the silence for server VAD.
             converter.reset()
             for _ in range(silence_frames):
@@ -370,18 +393,18 @@ def _consume_packets(stream, packets, converter, segmenter, on_chunk, stop_event
 
     last_sequence = 0
     last_packet_time = None
+    dry_pause = _QUIET_PAUSE_FRAMES * _FRAME_MS / 1000
     while not stop_event.is_set():
+        timeout = 0.1 if last_packet_time is None else min(0.1, max(0.0, last_packet_time + dry_pause - monotonic()))
         try:
-            sequence, overflow, pcm = packets.get(timeout=0.10)
+            sequence, overflow, pcm = packets.get(timeout=timeout)
         except Empty:
             if stop_event.is_set():
                 return
             if not stream.is_active():
-                raise CaptureError("音频设备停止了，请刷新设备列表并重新开始。")
+                raise CaptureError("音频设备停止了。", recoverable=True)
             # Some playback endpoints stop delivering callbacks when there is no output.
-            if last_packet_time is not None and (
-                monotonic() - last_packet_time >= _END_SILENCE_FRAMES * _FRAME_MS / 1000
-            ):
+            if last_packet_time is not None and monotonic() >= last_packet_time + dry_pause:
                 # A silent endpoint may never send a later packet to expose a sequence gap.
                 if last_dropped is not None and last_dropped() > last_sequence:
                     segmenter.discard()

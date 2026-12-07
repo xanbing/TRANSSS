@@ -27,6 +27,8 @@ _MAX_PENDING_BYTES = _PACKET_BYTES * 16
 _MAX_RESPONSE_BYTES = 1_048_576
 _CONNECT_TIMEOUT = 5.0
 _FINISH_TIMEOUT = 1.0
+_PAIR_WAIT = 0.16
+_MAX_WAITING_TRANSLATIONS = 32
 _STAGE = "火山引擎同声传译"
 
 
@@ -157,6 +159,12 @@ class _Sentence:
     text: str = ""
     snapshots: bool = False
 
+    @property
+    def span(self) -> tuple[int, int] | None:
+        if self.start is not None and self.end is not None and self.start < self.end:
+            return self.start, self.end
+        return None
+
     def update_text(self, fragment: str) -> None:
         if fragment:
             if self.text and fragment.startswith(self.text) and len(fragment) > len(self.text):
@@ -176,17 +184,17 @@ class _Subtitles:
         self._source: _Sentence | None = None
         self._target: _Sentence | None = None
         self._sequence = 0
-        self._sources: deque[_Sentence] = deque(maxlen=32)
-        self._targets: deque[_Sentence] = deque(maxlen=32)
-        self._seen_source: deque[tuple[int, int]] = deque(maxlen=64)
-        self._seen_target: deque[tuple[int, int]] = deque(maxlen=64)
+        self._sources: deque[_Sentence] = deque(maxlen=64)
+        self._targets: deque[tuple[_Sentence, float]] = deque()
+        self._last_source: _Sentence | None = None
+        self._last_target: _Sentence | None = None
 
     def discard_partial(self) -> None:
         if self._source is not None and self._source.text and self._on_discard is not None:
             self._on_discard(self._source.key)
         self._source = None
 
-    def _new_source(self, start: int | None) -> _Sentence:
+    def _new_sentence(self, start: int | None) -> _Sentence:
         self._sequence += 1
         return _Sentence(f"{self._prefix}:{self._sequence}", start)
 
@@ -194,10 +202,10 @@ class _Subtitles:
         kind = event.kind
         if kind == _Kind.SOURCE_START:
             self.discard_partial()
-            self._source = self._new_source(event.start)
+            self._source = self._new_sentence(event.start)
         elif kind == _Kind.SOURCE_TEXT:
             if self._source is None:
-                self._source = self._new_source(event.start)
+                self._source = self._new_sentence(event.start)
             previous = self._source.text
             self._source.update_text(event.text)
             if self._source.text != previous and not draining:
@@ -205,78 +213,83 @@ class _Subtitles:
         elif kind == _Kind.SOURCE_END:
             self._complete_source(event)
         elif kind == _Kind.TARGET_START:
-            self._target = _Sentence("", event.start)
+            self._target = self._new_sentence(event.start)
         elif kind == _Kind.TARGET_TEXT:
             if self._target is None:
-                self._target = _Sentence("", event.start)
+                self._target = self._new_sentence(event.start)
             self._target.update_text(event.text)
         elif kind == _Kind.TARGET_END:
             self._complete_target(event)
 
     @staticmethod
-    def _finish(sentence: _Sentence, event: _Response, seen: deque) -> bool:
-        start = event.start if event.start is not None else sentence.start
-        if start is None and event.end is not None:
-            # Proto3 omits an explicitly zero-valued start time on the first sentence.
-            start = 0
-        end = event.end
-        text = (event.text or sentence.text).strip()
-        if not text:
-            return False
-        if start is not None and end is not None and end > start:
-            span = (start, end)
-            if span in seen:
-                return False
-            seen.append(span)
-        sentence.start = start
-        sentence.end = end
-        sentence.text = text
-        return True
-
-    def _complete_source(self, event: _Response) -> None:
-        sentence = self._source or self._new_source(event.start)
-        if self._finish(sentence, event, self._seen_source):
-            self._source = None
-            self._sources.append(sentence)
-            self._on_source(sentence.key, sentence.text, True)
-            self._pair()
-
-    def _complete_target(self, event: _Response) -> None:
-        sentence = self._target or _Sentence("", event.start)
-        if self._finish(sentence, event, self._seen_target):
-            self._target = None
-            self._targets.append(sentence)
-            self._pair()
-
-    def _matching_source(self, target: _Sentence) -> _Sentence | None:
-        if not self._sources:
-            return None
-        if target.start is None:
-            return self._sources[0]
-        for source in self._sources:
-            if source.start == target.start:
-                return source
-        if self._source is not None and self._source.start == target.start:
-            return None
-        if target.end is not None:
-            overlapping = []
-            for source in self._sources:
-                if source.start is not None and source.end is not None:
-                    overlap = min(source.end, target.end) - max(source.start, target.start)
-                    if overlap > 0:
-                        overlapping.append((overlap, source))
-            if overlapping:
-                return max(overlapping, key=lambda candidate: candidate[0])[1]
-        # When timestamps are unavailable on both tracks, preserve their provider order.
-        if self._sources[0].start is None:
-            return self._sources[0]
+    def _active_for_end(active: _Sentence | None, event: _Response) -> _Sentence | None:
+        if active is not None and (
+            active.start is None or event.start is None or active.start == event.start
+        ):
+            return active
         return None
 
-    def _pair(self) -> None:
-        for target in tuple(self._targets):
-            source = self._matching_source(target)
-            if source is not None:
-                self._targets.remove(target)
+    def _finish_sentence(
+        self, active: _Sentence | None, event: _Response, previous: _Sentence | None,
+    ) -> _Sentence | None:
+        sentence = active or self._new_sentence(event.start)
+        if event.start is not None:
+            sentence.start = event.start
+        elif sentence.start is None and event.end is not None and (
+            previous is None or (active is None and previous.start == 0 and previous.end == event.end)
+        ):
+            # Proto3 omits a zero start timestamp, typically on the first span.
+            sentence.start = 0
+        sentence.end = event.end
+        sentence.text = (event.text or sentence.text).strip()
+        if not sentence.text:
+            return None
+        if (
+            active is None and previous is not None and sentence.span is not None
+            and sentence.span == previous.span and sentence.text == previous.text
+        ):
+            # An immediate replay without a new Start/Response must repeat both the interval and text.
+            return None
+        return sentence
+
+    def _complete_source(self, event: _Response) -> None:
+        active = self._active_for_end(self._source, event)
+        sentence = self._finish_sentence(active, event, self._last_source)
+        if active is not None:
+            self._source = None
+            if sentence is None and self._on_discard is not None:
+                self._on_discard(active.key)
+        if sentence is not None:
+            self._last_source = sentence
+            self._sources.append(sentence)
+            self._on_source(sentence.key, sentence.text, True)
+            self.flush_translations()
+
+    def _complete_target(self, event: _Response) -> None:
+        active = self._active_for_end(self._target, event)
+        sentence = self._finish_sentence(active, event, self._last_target)
+        if active is not None:
+            self._target = None
+        if sentence is not None:
+            self._last_target = sentence
+            self._targets.append((sentence, monotonic() + _PAIR_WAIT))
+            self.flush_translations()
+
+    def flush_translations(self, *, force: bool = False) -> None:
+        now = monotonic()
+        while self._targets:
+            target, deadline = self._targets[0]
+            span = target.span
+            matching = [source for source in self._sources if source.span == span] if span is not None else []
+            source = matching[0] if len(matching) == 1 else None
+            if source is None and span is not None and not force and now < deadline and (
+                len(self._targets) <= _MAX_WAITING_TRANSLATIONS
+            ):
+                break
+            self._targets.popleft()
+            if source is None:
+                self._on_result(target.key, "", target.text)
+            else:
                 self._sources.remove(source)
                 self._on_result(source.key, source.text, target.text)
 
@@ -312,6 +325,7 @@ class VolcInterpreter:
         self._on_status = on_status
         self._on_discard = on_discard
         self._lock = Lock()
+        self._device_lost = Event()
         self._pending = bytearray()
         self._overflowed = False
 
@@ -320,7 +334,7 @@ class VolcInterpreter:
         if not pcm or len(pcm) % 2:
             return
         with self._lock:
-            if self._overflowed:
+            if self._overflowed or self._device_lost.is_set():
                 return
             if len(self._pending) + len(pcm) > _MAX_PENDING_BYTES:
                 self._pending.clear()
@@ -328,14 +342,21 @@ class VolcInterpreter:
             else:
                 self._pending.extend(pcm)
 
+    def disconnect_audio(self) -> None:
+        """Finish this audio stream and start a fresh provider session after device loss."""
+        self._device_lost.set()
+
     def _clear_audio(self) -> None:
         with self._lock:
             self._pending.clear()
             self._overflowed = False
+            self._device_lost.clear()
 
     def _next_packet(self, *, tail: bool = False) -> bytes:
         with self._lock:
             if self._overflowed:
+                if tail:
+                    return b""
                 raise _Reconnect("火山引擎音频发送积压，正在恢复后续字幕。")
             if len(self._pending) < _PACKET_BYTES and not tail:
                 return b""
@@ -367,9 +388,11 @@ class VolcInterpreter:
                 self._clear_audio()
                 retry_delay = 1.0
                 self._on_status("")
-                self._process(connection, session_id, subtitles, stop_event)
-                self._finish(connection, session_id, subtitles)
-                return
+                next_send = self._process(connection, session_id, subtitles, stop_event)
+                self._finish(connection, session_id, subtitles, next_send)
+                if stop_event.is_set():
+                    return
+                continue
             except websocket.WebSocketBadStatusException as error:
                 status = error.status_code
                 message = _http_message(_STAGE, status)
@@ -382,6 +405,7 @@ class VolcInterpreter:
             except (OSError, websocket.WebSocketException):
                 message = "火山引擎同声传译连接中断，正在重新连接。"
             finally:
+                subtitles.flush_translations(force=True)
                 subtitles.discard_partial()
                 self._clear_audio()
                 if connection is not None:
@@ -407,40 +431,55 @@ class VolcInterpreter:
                     return True
         return False
 
-    def _process(self, connection, session_id: str, subtitles: _Subtitles, stop_event: Event) -> None:
+    def _process(self, connection, session_id: str, subtitles: _Subtitles, stop_event: Event) -> float:
         next_send = monotonic()
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not self._device_lost.is_set():
             now = monotonic()
             if now >= next_send:
                 packet = self._next_packet()
                 if packet:
                     connection.settimeout(0.8)
                     connection.send_binary(_audio_request(session_id, packet))
-                    next_send = now + _PACKET_SECONDS
+                    # Keep the packet clock stable across small scheduler overshoots, without sending in bursts.
+                    next_send += _PACKET_SECONDS
+                    if next_send <= now:
+                        next_send = now + _PACKET_SECONDS
+                else:
+                    next_send = now
             remaining = next_send - monotonic()
             wait = min(0.02, remaining) if remaining > 0 else 0.02
-            event = self._receive(connection, session_id, wait)
-            if event is not None:
-                _check_response(event)
-                if event.kind == _Kind.FINISHED:
-                    raise _Reconnect("火山引擎同声传译会话已结束，正在重新连接。")
-                subtitles.handle(event)
+            if self._receive_subtitles(connection, session_id, subtitles, wait):
+                raise _Reconnect("火山引擎同声传译会话已结束，正在重新连接。")
+        return next_send
 
-    def _finish(self, connection, session_id: str, subtitles: _Subtitles) -> None:
-        deadline = monotonic() + _FINISH_TIMEOUT
+    def _receive_subtitles(
+        self, connection, session_id: str, subtitles: _Subtitles, timeout: float, *, draining: bool = False,
+    ) -> bool:
+        event = self._receive(connection, session_id, timeout)
+        if event is not None:
+            _check_response(event)
+            if event.kind == _Kind.FINISHED:
+                return True
+            subtitles.handle(event, draining=draining)
+        subtitles.flush_translations()
+        return False
+
+    def _finish(self, connection, session_id: str, subtitles: _Subtitles, next_send: float) -> None:
         with suppress(_Reconnect, ProviderError, OSError, websocket.WebSocketException):
-            connection.settimeout(0.2)
-            packet = self._next_packet(tail=True)
-            if packet:
-                connection.send_binary(_audio_request(session_id, packet))
-            connection.send_binary(_request(session_id, _Kind.FINISH))
-            while monotonic() < deadline:
-                event = self._receive(connection, session_id, min(0.1, deadline - monotonic()))
-                if event is not None:
-                    _check_response(event)
-                    if event.kind == _Kind.FINISHED:
+            audio_deadline = monotonic() + _MAX_PENDING_BYTES * _PACKET_SECONDS / _PACKET_BYTES
+            while monotonic() < audio_deadline and (packet := self._next_packet(tail=True)):
+                while (until_send := next_send - monotonic()) > 0:
+                    if self._receive_subtitles(connection, session_id, subtitles, until_send, draining=True):
                         return
-                    subtitles.handle(event, draining=True)
+                connection.settimeout(0.2)
+                connection.send_binary(_audio_request(session_id, packet))
+                next_send = monotonic() + _PACKET_SECONDS
+            connection.settimeout(0.2)
+            connection.send_binary(_request(session_id, _Kind.FINISH))
+            deadline = monotonic() + _FINISH_TIMEOUT
+            while (remaining := deadline - monotonic()) > 0:
+                if self._receive_subtitles(connection, session_id, subtitles, min(0.1, remaining), draining=True):
+                    return
 
     @staticmethod
     def _receive(connection, session_id: str, timeout: float) -> _Response | None:

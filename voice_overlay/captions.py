@@ -69,7 +69,7 @@ class CaptionHistory(QObject):
         return saved
 
     def completed(self) -> list[CaptionSnapshot]:
-        return list(self._recent.values())
+        return [caption for caption in self._recent.values() if caption.original]
 
     def original_history(self) -> list[str]:
         """Return every finalized original in recognition order, including unsaved updates."""
@@ -123,8 +123,21 @@ class CaptionHistory(QObject):
             self.changed.emit()
 
     def update_translation(self, key: str, original: str, translation: str) -> None:
-        if self._valid_key(key):
-            self._finalize(key, original, clean_text(translation[:_MAX_DISPLAY_TEXT]))
+        if not self._valid_key(key):
+            return
+        translated = clean_text(translation[:_MAX_DISPLAY_TEXT])
+        if original.strip():
+            self._finalize(key, original, translated)
+            return
+        previous = self._recent.get(key) or self._archived_caption(key)
+        if previous is not None and previous.original:
+            self._finalize(key, previous.original, translated)
+        elif translated.strip() and key not in self._drafts:
+            caption = CaptionSnapshot(key, "", translated)
+            if caption != previous:
+                self._seen.add(key)
+                self._remember_recent(caption)
+                self.changed.emit()
 
     def _valid_key(self, key: str) -> bool:
         return 0 < len(key) <= _MAX_KEY and key not in self._retired
@@ -164,13 +177,16 @@ class CaptionHistory(QObject):
         if was_provisional:
             self._schedule_expiry()
         if recent:
-            self._recent[key] = caption
-            if len(self._recent) > _MAX_RECENT:
-                del self._recent[next(iter(self._recent))]
+            self._remember_recent(caption)
         if (recent and is_changed) or was_provisional:
             self.changed.emit()
         if previous is None or previous.original != text:
             self.history_changed.emit()
+
+    def _remember_recent(self, caption: CaptionSnapshot) -> None:
+        self._recent[caption.key] = caption
+        if len(self._recent) > _MAX_RECENT:
+            del self._recent[next(iter(self._recent))]
 
     def _archived_caption(self, key: str) -> CaptionSnapshot | None:
         pending = self._pending_writes.get(key)

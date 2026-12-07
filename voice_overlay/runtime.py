@@ -5,7 +5,7 @@ import time
 
 from PySide6.QtCore import QObject, Signal
 
-from .capture import AudioDevice, CaptureError, capture_audio, capture_pcm
+from .capture import AudioDevice, CaptureError, capture_audio, capture_pcm, list_devices
 from .providers import ApiSettings, ProviderError, TranslationResult, VoiceTranslator
 from .realtime import RealtimeTranscriber
 
@@ -28,6 +28,7 @@ def _keep_latest(target: queue.Queue, item):
 
 class SessionSignals(QObject):
     status = Signal(int, str)
+    device_state = Signal(int, str)
     source = Signal(int, str, str, bool)
     discard_source = Signal(int, str)
     result = Signal(int, str, str, str)
@@ -44,6 +45,8 @@ class InterpreterSettings:
 class TranslationSession:
     MAX_AUDIO_AGE = 18.0
     DRAFT_TIMEOUT = 3.0
+    AUDIO_RETRY_INITIAL = 0.5
+    AUDIO_RETRY_MAX = 4.0
 
     def __init__(
         self,
@@ -83,6 +86,8 @@ class TranslationSession:
         self._latest_draft_key: str | None = None
         self._connected = threading.Event()
         self._capture_finished = threading.Event()
+        self._capture_reconnecting = threading.Event()
+        self._capture_warning = ""
         self._realtime = None
         self._interpreter = None
         if realtime is not None:
@@ -189,37 +194,22 @@ class TranslationSession:
 
     def _capture(self) -> None:
         try:
-            if self._realtime is not None or self._interpreter is not None:
-                while not self._connected.wait(0.1):
+            device = self.device
+            while device is not None and not self._stopping.is_set():
+                if self._realtime is not None or self._interpreter is not None:
+                    while not self._connected.wait(0.1):
+                        if self._stopping.is_set():
+                            return
+                try:
+                    self._capture_on(device)
+                    return
+                except CaptureError as error:
+                    if not error.recoverable:
+                        raise
                     if self._stopping.is_set():
                         return
-
-            if self._interpreter is not None:
-                capture_pcm(
-                    self.device.index, self._interpreter.feed, self._stopping, expected_name=self.device.name,
-                )
-                return
-
-            callbacks = {}
-            if self._realtime is not None:
-                callbacks = {
-                    "on_stream_frame": self._realtime.feed,
-                    "on_stream_commit": self._realtime.commit,
-                }
-            elif self._two_pass:
-                callbacks = {
-                    "on_preview_chunk": self._enqueue_draft,
-                    "on_preview_discard": self._discard_capture_draft,
-                }
-            capture_audio(
-                self.device.index,
-                None if self._realtime is not None else self._enqueue_audio,
-                self._stopping,
-                threshold=self.threshold,
-                max_chunk_seconds=self.chunk_seconds,
-                expected_name=self.device.name,
-                **callbacks,
-            )
+                    self._audio_capture_lost()
+                    device = self._wait_for_device()
         except CaptureError as error:
             if not self._stopping.is_set():
                 self._error = str(error)
@@ -232,6 +222,71 @@ class TranslationSession:
                 self._capture_finished.set()
             else:
                 self.signals.stopped.emit(self.generation, self._error)
+
+    def _capture_on(self, device: AudioDevice) -> None:
+        options = {
+            "expected_name": device.name,
+            "expected_kind": device.kind,
+            "on_ready": self._audio_capture_ready,
+        }
+        if self._interpreter is not None:
+            capture_pcm(device.index, self._interpreter.feed, self._stopping, **options)
+            return
+        on_chunk = self._enqueue_audio
+        if self._realtime is not None:
+            on_chunk = None
+            options.update(on_stream_frame=self._realtime.feed, on_stream_commit=self._realtime.commit)
+        elif self._two_pass:
+            options.update(on_preview_chunk=self._enqueue_draft, on_preview_discard=self._discard_capture_draft)
+        capture_audio(
+            device.index, on_chunk, self._stopping,
+            threshold=self.threshold, max_chunk_seconds=self.chunk_seconds, **options,
+        )
+
+    def _audio_capture_lost(self) -> None:
+        self._discard_capture_draft()
+        if not self._capture_reconnecting.is_set():
+            self._capture_reconnecting.set()
+            self.signals.device_state.emit(self.generation, "reconnecting")
+            if self._interpreter is not None:
+                self._connected.clear()
+                self._interpreter.disconnect_audio()
+            elif self._realtime is not None:
+                self._realtime.commit()
+        self._set_capture_warning("音频设备暂时不可用，正在尝试重连原设备。")
+
+    def _audio_capture_ready(self) -> None:
+        self.signals.device_state.emit(self.generation, "connected")
+        if self._capture_reconnecting.is_set():
+            self._capture_warning = ""
+            self._capture_reconnecting.clear()
+            self._report_status("")
+
+    def _set_capture_warning(self, message: str) -> None:
+        if message != self._capture_warning and not self._stopping.is_set():
+            self._capture_warning = message
+            self.signals.status.emit(self.generation, message)
+
+    def _wait_for_device(self) -> AudioDevice | None:
+        delay = self.AUDIO_RETRY_INITIAL
+        while not self._stopping.wait(delay):
+            try:
+                matches = [
+                    device for device in list_devices()
+                    if device.name == self.device.name and device.kind == self.device.kind
+                ]
+            except CaptureError as error:
+                if not error.recoverable:
+                    raise
+                matches = []
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                self._set_capture_warning("找到多个同名音频设备，无法自动确认原设备。可停止后重新选择。")
+            else:
+                self._set_capture_warning("正在等待原音频设备重新连接。")
+            delay = min(delay * 2, self.AUDIO_RETRY_MAX)
+        return None
 
     def _recognize(self) -> None:
         worker = self._interpreter if self._interpreter is not None else self._realtime
@@ -273,7 +328,10 @@ class TranslationSession:
     def _stream_status(self, error: str) -> None:
         if not error:
             self._connected.set()
-        if not self._stopping.is_set():
+        self._report_status(error)
+
+    def _report_status(self, error: str) -> None:
+        if not self._stopping.is_set() and not self._capture_reconnecting.is_set():
             self.signals.status.emit(self.generation, error)
 
     def _handle_provider_error(self, error: ProviderError) -> bool:
@@ -282,7 +340,7 @@ class TranslationSession:
         if error.status in _PERMANENT_HTTP_ERRORS:
             self._fail(str(error))
             return False
-        self.signals.status.emit(self.generation, str(error))
+        self._report_status(str(error))
         return not self._stopping.wait(4 if error.status == 429 else 2)
 
     def _fail(self, message: str) -> None:
@@ -348,7 +406,7 @@ class TranslationSession:
 
             if self._stopping.is_set():
                 break
-            self.signals.status.emit(self.generation, "")
+            self._report_status("")
             if translated.translated and not self._audio_expired(received):
                 self.signals.result.emit(self.generation, key, translated.source, translated.translated)
 

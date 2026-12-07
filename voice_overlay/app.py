@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from .caption_style import CaptionStyle, CaptionStyleEditor
 from .captions import CaptionHistory
-from .capture import CaptureError, list_devices
+from .capture import MAX_WAV_SECONDS, CaptureError, list_devices
 from .history_page import HistoryPage
 from .overlay import SubtitleHotkey, SubtitleOverlay
 from .providers import ApiSettings, ProviderError, VoiceTranslator
@@ -132,6 +132,7 @@ class MainWindow(QWidget):
         self._session = None
         self._overlay_enabled = True
         self._overlay_moving = False
+        self._device_state = "待机"
         self._caption_style = CaptionStyle.from_data(self.preferences.data)
         self._capture_error = ""
         self._style_save_timer = QTimer(self, singleShot=True, interval=300)
@@ -147,6 +148,7 @@ class MainWindow(QWidget):
         self.hotkey = SubtitleHotkey(self._toggle_overlay)
         self.signals = SessionSignals()
         self.signals.status.connect(self._worker_status, Qt.ConnectionType.QueuedConnection)
+        self.signals.device_state.connect(self._worker_device_state, Qt.ConnectionType.QueuedConnection)
         self.signals.source.connect(self._worker_source, Qt.ConnectionType.QueuedConnection)
         self.signals.discard_source.connect(self._worker_discard_source, Qt.ConnectionType.QueuedConnection)
         self.signals.result.connect(self._worker_result, Qt.ConnectionType.QueuedConnection)
@@ -235,10 +237,8 @@ class MainWindow(QWidget):
         self.threshold = spin(40, 3000, 240, self.preferences.data.get("threshold"))
         self.threshold.setSingleStep(40)
         self.threshold.setToolTip("提高门限会减少小音量音效的触发。语音较轻时可调低。")
-        self.chunk_seconds = spin(1, 6, 6, self.preferences.data.get("chunk_seconds"), " 秒")
-        self.chunk_seconds.setToolTip("连续说话时按此长度发送音频。停顿时会提前发送。")
         layout.addWidget(field("检测门限", self.threshold))
-        layout.addWidget(field("最长分段", self.chunk_seconds))
+        layout.addWidget(label("按说话停顿分句。", wrap=True))
         view.addWidget(self.timing_box)
         view.addStretch()
         self.device.currentIndexChanged.connect(self._update_audio_hint)
@@ -276,7 +276,7 @@ class MainWindow(QWidget):
         controls.addWidget(self.visibility, 0, 2)
         controls.addWidget(clear, 0, 3)
         layout.addLayout(controls)
-        mode_tip = "无边框或窗口化模式 · Ctrl+Alt+S" if self.hotkey.registered else "适用无边框或窗口化模式"
+        mode_tip = "自动置顶 · Ctrl+Alt+S 可手动显隐" if self.hotkey.registered else "自动置顶"
         layout.addWidget(label(mode_tip, wrap=True))
         view.addWidget(overlay_box)
         view.addStretch()
@@ -544,12 +544,14 @@ class MainWindow(QWidget):
         if self._session is not None:
             self._session.stop()
             self.start_button.setEnabled(False)
+            self.overlay.set_status("正在停止…")
             self._set_status("正在停止音频采集…")
             return
 
         device = self.device.currentData()
         if device is None:
             self._set_status(self._capture_error or "没有可用的音频设备。连接设备后点击刷新。", True)
+            self.overlay.set_status("已停止工作")
             return
         self._store_profile()
         realtime = self._using_realtime()
@@ -564,22 +566,25 @@ class MainWindow(QWidget):
                 translator = self._build_translator()
             selected_api = ApiSettings(self.endpoint.text(), self.key.text()) if realtime else None
             session = TranslationSession(
-                self._generation + 1, device, translator, self.threshold.value(), float(self.chunk_seconds.value()),
+                self._generation + 1, device, translator, self.threshold.value(), MAX_WAV_SECONDS,
                 self.signals, realtime=selected_api, deepseek_two_pass=self._using_two_pass(),
                 interpretation=interpretation,
             )
         except ProviderError as error:
             self._set_status(str(error), True)
+            self.overlay.set_status("已停止工作")
             return
 
         saved = self._save_preferences()
         self._generation += 1
         self._session = session
+        self._device_state = "正在连接…"
         self.captions.begin_session()
         self._set_running(True)
         status = "正在连接 OpenAI Realtime…" if realtime else "正在监听所选设备。"
         if interpretation:
             status = "正在连接豆包同声传译 2.0…"
+        self.overlay.set_status(self._device_state)
         self._set_status(status if saved else "此设备暂时无法保存部分设置或密钥。", not saved)
         self._session.start()
 
@@ -595,7 +600,19 @@ class MainWindow(QWidget):
     @Slot(int, str)
     def _worker_status(self, generation: int, error: str) -> None:
         if self._session is not None and generation == self._generation and self.start_button.isEnabled():
-            self._set_status(error or "正在监听所选设备。", bool(error))
+            if error or self._device_state == "监听中":
+                self._set_status(error or "正在监听所选设备。", bool(error))
+            if self._device_state != "音频设备重连中…":
+                self.overlay.set_status("服务连接异常" if error else self._device_state)
+
+    @Slot(int, str)
+    def _worker_device_state(self, generation: int, state: str) -> None:
+        if self._session is None or generation != self._generation or not self.start_button.isEnabled():
+            return
+        self._device_state = "音频设备重连中…" if state == "reconnecting" else "监听中"
+        self.overlay.set_status(self._device_state)
+        if state == "connected":
+            self._set_status("正在监听所选设备。")
 
     @Slot(int, str, str, bool)
     def _worker_source(self, generation: int, key: str, original: str, final: bool) -> None:
@@ -622,6 +639,8 @@ class MainWindow(QWidget):
         if generation != self._generation:
             return
         self._session = None
+        self._device_state = "已停止工作"
+        self.overlay.set_status(self._device_state)
         self._set_running(False)
         self._set_status(error or "音频采集已停止。", bool(error))
         self.captions.finish_session()
@@ -678,7 +697,6 @@ class MainWindow(QWidget):
             interpretation_source=self.interpretation_source.currentData(),
             interpretation_target=self.interpretation_target.currentData(),
             threshold=self.threshold.value(),
-            chunk_seconds=self.chunk_seconds.value(),
             caption_style=self._caption_style.to_data(),
             ui_skin=self.skin.currentData(),
             openai_realtime=self.realtime.isChecked(),

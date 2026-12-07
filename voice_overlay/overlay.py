@@ -5,11 +5,11 @@ from functools import cached_property
 from itertools import zip_longest
 from math import ceil
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFontMetricsF, QGuiApplication, QMouseEvent, QPainter, QPen, QTextLayout, QTextLine, QTextOption,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from .caption_style import CaptionStyle, TrackStyle
 from .captions import CaptionSnapshot
@@ -18,6 +18,17 @@ from .captions import CaptionSnapshot
 _TEXT_INSET = 21
 _BACKGROUND_X = 3
 _BACKGROUND_Y = 1
+_TOPMOST = wintypes.HWND(-1)
+_KEEP_GEOMETRY_WITHOUT_ACTIVATION = 0x0001 | 0x0002 | 0x0010 | 0x0200
+
+
+def _topmost_function():
+    if QGuiApplication.platformName() != "windows":
+        return None
+    call = ctypes.windll.user32.SetWindowPos
+    call.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    call.restype = wintypes.BOOL
+    return call
 
 
 @dataclass
@@ -192,6 +203,15 @@ class SubtitleOverlay(QWidget):
         self._drag_offset = None
         self._screen_name = ""
         self._anchor = None
+        self._screen_area = None
+        self._topmost = _topmost_function()
+        self._maintenance = QTimer(self, interval=400)
+        self._maintenance.timeout.connect(self._keep_above)
+        self._status = QLabel("待机", None, flags)
+        self._status.setWindowTitle("TRANSSS · 状态")
+        self._status.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._status.setStyleSheet("QLabel {color: white; background: #202020; padding: 4px 8px;}")
         if isinstance(position, dict):
             name = position.get("screen")
             x, bottom = position.get("x"), position.get("bottom")
@@ -211,6 +231,12 @@ class SubtitleOverlay(QWidget):
         if not enabled:
             self.set_moving(False)
         self._render()
+
+    def set_status(self, text: str) -> None:
+        self._status.setText(text)
+        if self._enabled:
+            self._status.adjustSize()
+            self._keep_above()
 
     def set_moving(self, moving: bool) -> None:
         if moving == self._moving:
@@ -246,14 +272,18 @@ class SubtitleOverlay(QWidget):
             value.update(x=self._anchor.x(), bottom=self._anchor.y())
         return value
 
-    def _render(self) -> None:
+    def _screen_for_overlay(self):
         screen = next((screen for screen in QGuiApplication.screens() if screen.name() == self._screen_name), None)
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
+        return screen or QGuiApplication.primaryScreen()
+
+    def _render(self) -> None:
+        screen = self._screen_for_overlay()
         if screen is None:
             return
 
         area = screen.availableGeometry()
+        screen_changed = self._screen_area != area
+        self._screen_area = area
         width = min(1180, max(1, area.width() - 36), max(420, round(area.width() * 0.72)))
         self._rows = self._layout_rows(caption_text_width(width))
         total_height = caption_rows_height(self._rows)
@@ -272,15 +302,49 @@ class SubtitleOverlay(QWidget):
             x = min(max(x, area.left()), max(area.left(), area.right() - self.width() + 1))
             y = min(max(bottom - self.height(), area.top()), max(area.top(), area.bottom() - self.height() + 1))
             self.move(x, y)
-        if self._enabled and (self._moving or any(row.line is not None for row in self._rows)):
+        if self._enabled:
             self.update()
-            if not self.isVisible():
+            showing = not self.isVisible()
+            if showing:
                 self.show()
+            if screen_changed or not self._status.isVisible():
+                self._status.adjustSize()
+                self._status.move(area.topLeft() + QPoint(12, 12))
+            if not self._status.isVisible():
+                self._status.show()
+            if showing or screen_changed:
+                self._keep_above()
+            if not self._maintenance.isActive():
+                self._maintenance.start()
         else:
             self.hide()
+            self._status.hide()
+            self._maintenance.stop()
+
+    def _keep_above(self) -> None:
+        if not self._enabled:
+            return
+        screen = self._screen_for_overlay()
+        if screen is not None and screen.availableGeometry() != self._screen_area:
+            self._render()
+            return
+        if self._topmost is not None:
+            for window in (self, self._status):
+                if window.isVisible():
+                    self._topmost(int(window.winId()), _TOPMOST, 0, 0, 0, 0, _KEEP_GEOMETRY_WITHOUT_ACTIVATION)
 
     def _layout_rows(self, text_width: int) -> list[_Row]:
-        return layout_caption_rows(self._captions, self._style, text_width)
+        captions = self._captions
+        if not captions:
+            originals = self._style.original.lines
+            translations = self._style.translation.lines
+            captions = [
+                CaptionSnapshot(
+                    f"preview:{index}", "test test" if index < originals else "", "测试测试" if index < translations else ""
+                )
+                for index in range(max(originals, translations))
+            ]
+        return layout_caption_rows(captions, self._style, text_width)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -318,6 +382,11 @@ class SubtitleOverlay(QWidget):
                 self._render()
                 self.position_changed.emit()
             event.accept()
+
+    def closeEvent(self, event) -> None:
+        self._maintenance.stop()
+        self._status.close()
+        super().closeEvent(event)
 
 
 class SubtitleHotkey(QAbstractNativeEventFilter):
