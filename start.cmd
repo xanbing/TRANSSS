@@ -30,7 +30,7 @@ if errorlevel 1 goto venv_error
 if exist ".venv\requirements.installed.txt" (
     fc /b requirements.txt .venv\requirements.installed.txt >nul 2>&1
     if not errorlevel 1 (
-        "%APP_PYTHON%" -c "import keyring, pyaudiowpatch, PySide6.QtWidgets, websocket" >nul 2>&1
+        "%APP_PYTHON%" -c "import keyring, pyaudiowpatch, PySide6.QtWidgets, websocket, webrtcvad" >nul 2>&1
         if not errorlevel 1 goto launch
     )
 )

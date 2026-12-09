@@ -25,6 +25,7 @@ from .caption_style import CaptionStyle, CaptionStyleEditor
 from .captions import CaptionHistory
 from .capture import MAX_WAV_SECONDS, CaptureError, list_devices
 from .history_page import HistoryPage
+from .microphone import MicrophonePage
 from .overlay import SubtitleHotkey, SubtitleOverlay
 from .providers import ApiSettings, ProviderError, VoiceTranslator
 from .runtime import InterpreterSettings, SessionSignals, TranslationSession
@@ -149,10 +150,14 @@ class MainWindow(QWidget):
         self.signals = SessionSignals()
         self.signals.status.connect(self._worker_status, Qt.ConnectionType.QueuedConnection)
         self.signals.device_state.connect(self._worker_device_state, Qt.ConnectionType.QueuedConnection)
+        self.signals.segment_started.connect(self._worker_segment_started, Qt.ConnectionType.QueuedConnection)
         self.signals.source.connect(self._worker_source, Qt.ConnectionType.QueuedConnection)
         self.signals.discard_source.connect(self._worker_discard_source, Qt.ConnectionType.QueuedConnection)
         self.signals.result.connect(self._worker_result, Qt.ConnectionType.QueuedConnection)
         self.signals.stopped.connect(self._worker_stopped, Qt.ConnectionType.QueuedConnection)
+        self.microphone_page = MicrophonePage(self.preferences)
+        self.microphone_page.overlay_changed.connect(self.overlay.set_microphone_caption)
+        self.microphone_page.refresh_requested.connect(self._refresh_devices)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -163,6 +168,7 @@ class MainWindow(QWidget):
         select(self.provider, self.preferences.data.get("provider", "deepseek"))
         self._show_profile()
         self._refresh_devices(restore=True)
+        self.microphone_page.activate_saved()
         self.skin.blockSignals(True)
         select(self.skin, self.preferences.data.get("ui_skin", "system"))
         self.skin.blockSignals(False)
@@ -176,6 +182,7 @@ class MainWindow(QWidget):
             (self._make_api_page(), "API"),
             (self._make_overlay_page(), "字幕"),
             (HistoryPage(self.captions, notify=self._set_status), "历史"),
+            (self.microphone_page, "我的麦克风"),
             (self._make_settings_page(), "设置"),
         ):
             scroll = QScrollArea()
@@ -511,6 +518,7 @@ class MainWindow(QWidget):
         if not devices:
             self.device.addItem("未发现音频设备")
         self.device.blockSignals(False)
+        self.microphone_page.update_devices(devices)
         self._update_audio_hint()
 
     def _update_audio_hint(self) -> None:
@@ -518,7 +526,7 @@ class MainWindow(QWidget):
         if device is None:
             hint = self._capture_error or "连接耳机、扬声器或麦克风后，点击刷新。"
         elif device.kind == "loopback":
-            hint = "采集此设备播放的声音。可将游戏语音单独输出到一个设备。"
+            hint = "采集此设备上的所有声音。游戏支持单独的语音聊天输出时，可把队友语音送到独立设备再回录。"
         else:
             hint = "采集此麦克风收到的声音。"
         self.audio_hint.setText(hint)
@@ -619,6 +627,11 @@ class MainWindow(QWidget):
         accepting = self.start_button.isEnabled() or (final and self._using_interpretation())
         if self._session is not None and generation == self._generation and accepting:
             self.captions.update_source(f"{self._caption_namespace}:{generation}:{key}", original, final)
+
+    @Slot(int, str)
+    def _worker_segment_started(self, generation: int, key: str) -> None:
+        if self._session is not None and generation == self._generation:
+            self.captions.note_segment(f"{self._caption_namespace}:{generation}:{key}")
 
     @Slot(int, str)
     def _worker_discard_source(self, generation: int, key: str) -> None:
@@ -723,6 +736,7 @@ class MainWindow(QWidget):
         return saved
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.microphone_page.controller.disable()
         if self._session is not None:
             self._session.stop()
         self._style_save_timer.stop()

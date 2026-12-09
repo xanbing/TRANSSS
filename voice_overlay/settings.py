@@ -80,28 +80,30 @@ def credential_id(profile: str, role: str, endpoint: str) -> str:
 class Credentials:
     SERVICE = "GameVoiceTranslator"
 
-    def __init__(self, preferences: Preferences) -> None:
+    def __init__(self, preferences: Preferences, *, namespace: str = "") -> None:
         from keyring.backends.Windows import WinVaultKeyring
 
         self.preferences = preferences
         self.backend = WinVaultKeyring()
+        self.service = f"{self.SERVICE}.{namespace}" if namespace else self.SERVICE
+        self.index = f"{namespace}_credentials" if namespace else "credentials"
 
     def read(self, identity: str) -> str:
-        return self.backend.get_password(self.SERVICE, identity) or ""
+        return self.backend.get_password(self.service, identity) or ""
 
     def write(self, identity: str, value: str) -> None:
         if not value:
             self._delete(identity)
             return
-        self.backend.set_password(self.SERVICE, identity, value)
-        self.preferences.data["credentials"] = sorted(self._identities() | {identity})
+        self.backend.set_password(self.service, identity, value)
+        self.preferences.data[self.index] = sorted(self._identities() | {identity})
 
     def forget(self) -> None:
         for identity in self._identities():
             self._delete(identity)
 
     def _identities(self) -> set[str]:
-        values = self.preferences.data.get("credentials", [])
+        values = self.preferences.data.get(self.index, [])
         return {value for value in values if isinstance(value, str)} if isinstance(values, list) else set()
 
     def _delete(self, identity: str) -> None:
@@ -110,8 +112,8 @@ class Credentials:
             from keyring.errors import PasswordDeleteError
 
             try:
-                self.backend.delete_password(self.SERVICE, identity)
+                self.backend.delete_password(self.service, identity)
             except PasswordDeleteError:
                 if self.read(identity):
                     raise
-            self.preferences.data["credentials"] = sorted(identities - {identity})
+            self.preferences.data[self.index] = sorted(identities - {identity})

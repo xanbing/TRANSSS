@@ -14,6 +14,8 @@ from time import monotonic
 from typing import Literal
 import wave
 
+from .speech_detector import SpeechDetector
+
 
 _OUTPUT_RATE = 16_000
 STREAM_SAMPLE_RATE = 24_000
@@ -21,10 +23,11 @@ MAX_WAV_SECONDS = 30.0
 _FRAME_MS = 20
 _PREROLL_FRAMES = 10
 _TRIGGER_FRAMES = 2
-_MIN_VOICE_FRAMES = 5
-_QUIET_PAUSE_FRAMES = 11
-_MAX_PAUSE_FRAMES = 13
-_KEEP_SILENCE_FRAMES = 4
+_MIN_VOICE_FRAMES = 2
+_PAUSE_FRAMES = 6
+_KEEP_SILENCE_FRAMES = 3
+_MIN_STREAM_BYTES = STREAM_SAMPLE_RATE * 2 * 120 // 1000
+_MAX_LIVE_FRAMES = 30 * 1000 // _FRAME_MS
 _PREVIEW_FRAMES = 1000 // _FRAME_MS
 
 
@@ -139,9 +142,9 @@ class _PhraseSegmenter:
         on_preview_chunk: Callable[[bytes], None] | None = None,
         on_preview_discard: Callable[[], None] | None = None,
     ):
-        self._threshold = threshold
-        self._quiet_level = max(1, threshold // 2)
-        self._max_frames = round(max_seconds * 1000 / _FRAME_MS) if on_stream_frame is None else None
+        live = on_stream_frame is not None
+        self._detector = SpeechDetector(threshold, STREAM_SAMPLE_RATE if live else _OUTPUT_RATE)
+        self._max_frames = _MAX_LIVE_FRAMES if live else round(max_seconds * 1000 / _FRAME_MS)
         self._on_stream_frame = on_stream_frame
         self._on_stream_commit = on_stream_commit
         self._on_preview_chunk = on_preview_chunk
@@ -153,21 +156,33 @@ class _PhraseSegmenter:
         self._preroll: deque[bytes] = deque(maxlen=_PREROLL_FRAMES)
         self._active: list[bytes] | None = None
         self._leading_frames = 0
+        self._active_frames = 0
         self._trigger = 0
         self._voiced = 0
         self._trailing_silence = 0
-        self._quiet_frames = 0
         self._stream_started = False
+
+    def _start_stream(self, *, pad: bool = False) -> None:
+        if self._on_stream_frame is None or self._active is None or self._voiced < _MIN_VOICE_FRAMES:
+            return
+        if pad or len(self._active) * len(self._active[0]) >= _MIN_STREAM_BYTES:
+            pcm = b"".join(self._active)
+            self._on_stream_frame(pcm.ljust(_MIN_STREAM_BYTES, b"\0"))
+            self._active.clear()
+            self._stream_started = True
 
     def _finish(self, *, continuous: bool = False, keep_preroll: bool = False) -> bytes | None:
         wav = None
         if self._on_stream_commit:
+            if not self._stream_started:
+                self._start_stream(pad=True)
             if self._stream_started:
                 self._on_stream_commit()
         elif self._active and self._voiced >= _MIN_VOICE_FRAMES:
             end = len(self._active) - max(0, self._trailing_silence - _KEEP_SILENCE_FRAMES)
             wav = _to_wav(b"".join(self._active[:end]))
-        preroll = self._preroll if keep_preroll else ()
+        # Carry only the quiet tail into the next phrase. Its predecessor may have ended within the preroll window.
+        preroll = list(self._preroll)[-self._trailing_silence:] if keep_preroll else ()
         self.reset()
         self._preroll.extend(preroll)
         if continuous:
@@ -175,12 +190,18 @@ class _PhraseSegmenter:
         return wav
 
     def finish(self) -> bytes | None:
+        self._detector.reset()
         return self._finish()
+
+    @property
+    def active(self) -> bool:
+        return self._active is not None
 
     def final_delivered(self) -> None:
         self._preview_sent = False
 
     def discard(self) -> None:
+        self._detector.reset()
         self.reset()
         if self._preview_sent:
             self._preview_sent = False
@@ -188,17 +209,19 @@ class _PhraseSegmenter:
                 self._on_preview_discard()
 
     def feed(self, frame: bytes) -> bytes | None:
-        rms = audioop.rms(frame, 2)
-        voice = rms >= self._threshold
+        voice = self._detector.is_speech(frame)
         self._preroll.append(frame)
         if self._active is None:
             self._trigger = self._trigger + 1 if voice else 0
             if self._trigger >= _TRIGGER_FRAMES:
                 self._active = list(self._preroll)
+                self._active_frames = len(self._active)
                 self._leading_frames = len(self._active) - self._trigger
                 self._voiced = self._trigger
+                self._start_stream()
             return None
 
+        self._active_frames += 1
         if not self._stream_started:
             self._active.append(frame)
         if voice:
@@ -206,19 +229,16 @@ class _PhraseSegmenter:
             self._trailing_silence = 0
         else:
             self._trailing_silence += 1
-        self._quiet_frames = self._quiet_frames + 1 if rms < self._quiet_level else 0
 
         if self._on_stream_frame:
             if self._stream_started:
                 self._on_stream_frame(frame)
-            elif self._voiced >= _MIN_VOICE_FRAMES:
-                self._stream_started = True
-                self._on_stream_frame(b"".join(self._active))
-                self._active.clear()
+            else:
+                self._start_stream()
 
-        if self._quiet_frames >= _QUIET_PAUSE_FRAMES or self._trailing_silence >= _MAX_PAUSE_FRAMES:
+        if self._trailing_silence >= _PAUSE_FRAMES:
             return self._finish(keep_preroll=True)
-        if self._max_frames is not None and len(self._active) >= self._max_frames:
+        if self._active_frames >= self._max_frames:
             return self._finish(continuous=voice)
         if (
             self._on_preview_chunk is not None and not self._preview_sent and voice
@@ -245,8 +265,10 @@ def capture_audio(
     on_preview_chunk: Callable[[bytes], None] | None = None,
     on_preview_discard: Callable[[], None] | None = None,
     on_ready: Callable[[], None] | None = None,
+    on_context_frame: Callable[[bytes, bool], None] | None = None,
+    on_context_gap: Callable[[], None] | None = None,
 ) -> None:
-    """Capture pause-delimited phrases. The WAV safety cap doesn't split live streams."""
+    """Capture pause-delimited phrases with a maximum length for continuous audio."""
     if not 1 <= threshold <= 32_767:
         raise CaptureError("静音阈值必须在 1 到 32767 之间。")
     if not 1 <= max_chunk_seconds <= MAX_WAV_SECONDS:
@@ -257,19 +279,26 @@ def capture_audio(
     if (live and on_preview_chunk is not None) or (on_preview_discard is not None and on_preview_chunk is None):
         raise ValueError("Preview callbacks require WAV capture and a preview chunk callback.")
 
-    def consume(stream, packets, rate, channels, last_dropped):
-        converter = _PcmConverter(rate, channels, STREAM_SAMPLE_RATE if live else _OUTPUT_RATE)
+    try:
         segmenter = _PhraseSegmenter(
             threshold, max_chunk_seconds, on_stream_frame, on_stream_commit,
             on_preview_chunk, on_preview_discard,
         )
+    except ImportError as exc:
+        raise CaptureError("无法加载 WebRTC 语音检测，请重新安装应用依赖。") from exc
+
+    def consume(stream, packets, rate, channels, last_dropped):
+        converter = _PcmConverter(rate, channels, STREAM_SAMPLE_RATE if live else _OUTPUT_RATE)
         try:
             _consume_packets(
                 stream, packets, converter, segmenter, on_chunk, stop_event, live,
-                last_dropped if on_preview_chunk is not None else None,
+                last_dropped if on_preview_chunk is not None or on_context_gap is not None else None,
+                on_context_frame, on_context_gap,
             )
         finally:
             segmenter.discard()
+            if on_context_gap:
+                on_context_gap()
 
     _capture_device(device_index, stop_event, expected_name, expected_kind, on_ready, consume)
 
@@ -385,15 +414,35 @@ def _consume_pcm(stream, packets, converter, on_pcm, stop_event) -> None:
             on_pcm(frame)
 
 
-def _consume_packets(stream, packets, converter, segmenter, on_chunk, stop_event, live, last_dropped) -> None:
+def _consume_packets(
+    stream, packets, converter, segmenter, on_chunk, stop_event, live, last_dropped,
+    on_context_frame=None, on_context_gap=None,
+) -> None:
     def publish(wav: bytes | None) -> None:
         if wav and on_chunk and not stop_event.is_set():
             on_chunk(wav)
             segmenter.final_delivered()
 
+    def advance_quiet_context(until: float) -> None:
+        nonlocal context_time
+        if on_context_frame is None or context_time is None:
+            return
+        frames = int((until - context_time) / frame_seconds)
+        if frames > _MAX_LIVE_FRAMES:
+            if on_context_gap:
+                on_context_gap()
+            context_time = until
+        elif frames > 0:
+            for _ in range(frames):
+                on_context_frame(silence, False)
+            context_time += frames * frame_seconds
+
     last_sequence = 0
     last_packet_time = None
-    dry_pause = _QUIET_PAUSE_FRAMES * _FRAME_MS / 1000
+    context_time = None
+    frame_seconds = _FRAME_MS / 1000
+    dry_pause = _PAUSE_FRAMES * frame_seconds
+    silence = bytes(_OUTPUT_RATE * _FRAME_MS // 1000 * 2)
     while not stop_event.is_set():
         timeout = 0.1 if last_packet_time is None else min(0.1, max(0.0, last_packet_time + dry_pause - monotonic()))
         try:
@@ -404,14 +453,19 @@ def _consume_packets(stream, packets, converter, segmenter, on_chunk, stop_event
             if not stream.is_active():
                 raise CaptureError("音频设备停止了。", recoverable=True)
             # Some playback endpoints stop delivering callbacks when there is no output.
-            if last_packet_time is not None and monotonic() >= last_packet_time + dry_pause:
+            now = monotonic()
+            if last_packet_time is not None and now >= last_packet_time + dry_pause:
                 # A silent endpoint may never send a later packet to expose a sequence gap.
                 if last_dropped is not None and last_dropped() > last_sequence:
                     segmenter.discard()
+                    if on_context_gap:
+                        on_context_gap()
                 else:
                     publish(segmenter.finish())
+                    context_time = last_packet_time
                 converter.reset()
                 last_packet_time = None
+            advance_quiet_context(now)
             continue
 
         last_packet_time = monotonic()
@@ -421,8 +475,16 @@ def _consume_packets(stream, packets, converter, segmenter, on_chunk, stop_event
                 segmenter.finish()
             else:
                 segmenter.discard()
+            if on_context_gap:
+                on_context_gap()
+        else:
+            advance_quiet_context(last_packet_time - frame_seconds)
+        context_time = None
         last_sequence = sequence
         for frame in converter.frames(pcm):
             if stop_event.is_set():
                 return
-            publish(segmenter.feed(frame))
+            wav = segmenter.feed(frame)
+            if on_context_frame:
+                on_context_frame(frame, segmenter.active)
+            publish(wav)

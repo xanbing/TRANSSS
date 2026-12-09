@@ -196,8 +196,14 @@ def _post_events(
                     yield value
 
 
-def _post_json(url: str, payload: dict, headers: dict[str, str], stage: str, timeout: float) -> dict:
-    return _post(url, json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json", **headers}, stage, timeout)
+def _post_json(
+    url: str, payload: dict, headers: dict[str, str], stage: str, timeout: float,
+    *, cancelled: Callable[[], bool] | None = None,
+) -> dict:
+    return _post(
+        url, json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json", **headers},
+        stage, timeout, cancelled=cancelled,
+    )
 
 
 def _bearer(settings: ApiSettings) -> dict[str, str]:
@@ -312,25 +318,34 @@ class VoiceTranslator:
             elif (source or published) and not (cancelled and cancelled()):
                 on_source_final(source)
 
-        source_callback = publish if on_source is not None else None
-        if self.direct is not None:
-            result = self._translate_gemini(self.direct, wav_bytes, source_callback, cancelled)
-            finish_source(result.source)
-            return result
-        assert self.asr is not None and self.chat is not None
-        source = self._transcribe(self.asr, wav_bytes, source_callback, cancelled)
-        finish_source(source)
-        if not source or (cancelled and cancelled()):
+        result = self.recognize_audio(wav_bytes, cancelled=cancelled, on_source=publish if on_source else None)
+        finish_source(result.source)
+        if cancelled and cancelled():
             return TranslationResult("", "")
-        return TranslationResult(source, self.translate_text(source))
+        if self.direct is not None or not result.source:
+            return result
+        return TranslationResult(result.source, self.translate_text(result.source, cancelled=cancelled))
+
+    def recognize_audio(
+        self, wav_bytes: bytes, *, cancelled: Callable[[], bool] | None = None,
+        on_source: Callable[[str], None] | None = None,
+    ) -> TranslationResult:
+        """Recognize audio, with a translation only when the provider returns both in one call."""
+        if cancelled and cancelled():
+            return TranslationResult("", "")
+        if self.direct is not None:
+            return self._translate_gemini(self.direct, wav_bytes, on_source, cancelled)
+        source = self.transcribe_audio(wav_bytes, cancelled=cancelled, on_source=on_source)
+        return TranslationResult(source, "")
 
     def transcribe_audio(
         self, wav_bytes: bytes, *, cancelled: Callable[[], bool] | None = None, timeout: float | None = None,
+        on_source: Callable[[str], None] | None = None,
     ) -> str:
         """Transcribe one audio segment without invoking the translation API."""
         if self.asr is None:
             raise ProviderError("当前供应商没有单独的语音识别接口。")
-        return self._transcribe(self.asr, wav_bytes, None, cancelled, timeout=timeout)
+        return self._transcribe(self.asr, wav_bytes, on_source, cancelled, timeout=timeout)
 
     def _transcribe(
         self, settings: ApiSettings, wav_bytes: bytes, on_source: Callable[[str], None] | None,
@@ -379,7 +394,7 @@ class VoiceTranslator:
             raise ProviderError("语音识别返回了无法读取的结果，请检查接口类型和模型。")
         return result["text"].strip()
 
-    def translate_text(self, source: str) -> str:
+    def translate_text(self, source: str, *, cancelled: Callable[[], bool] | None = None) -> str:
         """Translate finalized speech, including text recognized by a live audio session."""
         settings = self.chat
         if settings is None:
@@ -401,7 +416,10 @@ class VoiceTranslator:
 
         result = _post_json(
             f"{settings.base_url}/chat/completions", payload, _bearer(settings), "文字翻译", self.timeout,
+            cancelled=cancelled,
         )
+        if cancelled and cancelled():
+            return ""
         try:
             translated = _text(result["choices"][0]["message"]["content"])
         except (IndexError, KeyError, TypeError):
@@ -460,7 +478,7 @@ class VoiceTranslator:
                         output += _gemini_output(event)
                         on_source(_gemini_source_prefix(output))
             else:
-                result = _post_json(f"{url}:generateContent", payload, headers, stage, self.timeout)
+                result = _post_json(f"{url}:generateContent", payload, headers, stage, self.timeout, cancelled=cancelled)
                 output = _gemini_output(result)
             if cancelled and cancelled():
                 return TranslationResult("", "")

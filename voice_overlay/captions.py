@@ -26,6 +26,7 @@ class CaptionHistory(QObject):
         self._restored = self._store is None
         self._drafts: dict[str, tuple[str, float]] = {}
         self._seen: set[str] = set()
+        self._segment_order: dict[str, tuple[int, int]] = {}
         self._retired: set[str] = set()
         self._write_failed = False
         self._expires = QTimer(self, singleShot=True)
@@ -40,6 +41,8 @@ class CaptionHistory(QObject):
                 QTimer.singleShot(0, self._report_storage_error)
 
     def begin_session(self) -> None:
+        self._recent = {caption.key: caption for caption in self._ordered(list(self._recent.values()))}
+        self._segment_order.clear()
         self._seen.clear()
         self._retired.clear()
         if self._drop_live():
@@ -69,7 +72,13 @@ class CaptionHistory(QObject):
         return saved
 
     def completed(self) -> list[CaptionSnapshot]:
-        return [caption for caption in self._recent.values() if caption.original]
+        return self._ordered([caption for caption in self._recent.values() if caption.original])
+
+    def note_segment(self, key: str) -> None:
+        predecessor, marker, index = key.rpartition(".recovered.")
+        order = self._segment_order.get(predecessor) if marker else None
+        position = (order[0], int(index)) if order and index.isdecimal() else (len(self._segment_order) + 1, 0)
+        self._segment_order.setdefault(key, position)
 
     def original_history(self) -> list[str]:
         """Return every finalized original in recognition order, including unsaved updates."""
@@ -162,7 +171,7 @@ class CaptionHistory(QObject):
             return
         text = clean_text(text)
         self._seen.add(key)
-        translated = previous.translated if previous else ""
+        translated = previous.translated if previous and previous.original == text else ""
         if translation is not None:
             translated = translation
         caption = CaptionSnapshot(key, text, translated)
@@ -186,7 +195,8 @@ class CaptionHistory(QObject):
     def _remember_recent(self, caption: CaptionSnapshot) -> None:
         self._recent[caption.key] = caption
         if len(self._recent) > _MAX_RECENT:
-            del self._recent[next(iter(self._recent))]
+            oldest = self._ordered(list(self._recent.values()))[0]
+            del self._recent[oldest.key]
 
     def _archived_caption(self, key: str) -> CaptionSnapshot | None:
         pending = self._pending_writes.get(key)
@@ -203,10 +213,17 @@ class CaptionHistory(QObject):
             self._save.start()
 
     def snapshots(self) -> list[CaptionSnapshot]:
-        return [
+        return self._ordered([
             CaptionSnapshot(key, caption.original[:_MAX_DISPLAY_TEXT], caption.translated)
             for key, caption in self._recent.items()
-        ] + [CaptionSnapshot(key, text, "") for key, (text, _) in self._drafts.items()]
+        ] + [CaptionSnapshot(key, text, "") for key, (text, _) in self._drafts.items()])
+
+    def _ordered(self, captions: list[CaptionSnapshot]) -> list[CaptionSnapshot]:
+        ordered = iter(sorted(
+            (caption for caption in captions if caption.key in self._segment_order),
+            key=lambda caption: self._segment_order[caption.key],
+        ))
+        return [next(ordered) if caption.key in self._segment_order else caption for caption in captions]
 
     def _schedule_expiry(self) -> None:
         oldest = min((updated for _, updated in self._drafts.values()), default=None)

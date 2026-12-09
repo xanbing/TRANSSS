@@ -1,34 +1,27 @@
 from dataclasses import dataclass, field
+from collections.abc import Callable
 import queue
 import threading
 import time
+from typing import TypeVar
 
 from PySide6.QtCore import QObject, Signal
 
 from .capture import AudioDevice, CaptureError, capture_audio, capture_pcm, list_devices
 from .providers import ApiSettings, ProviderError, TranslationResult, VoiceTranslator
 from .realtime import RealtimeTranscriber
+from .recovery import ContextRecovery, new_after_context, reconcile
 
 
 _PERMANENT_HTTP_ERRORS = {301, 302, 303, 307, 308, 400, 401, 402, 403, 404, 413, 415, 422}
-
-
-def _keep_latest(target: queue.Queue, item):
-    try:
-        target.put_nowait(item)
-        return None
-    except queue.Full:
-        try:
-            dropped = target.get_nowait()
-        except queue.Empty:
-            dropped = None
-        target.put_nowait(item)
-        return dropped
+_RETRYABLE_HTTP_ERRORS = {None, 408, 425, 429, 500, 502, 503, 504}
+_ProviderResult = TypeVar("_ProviderResult", str, TranslationResult)
 
 
 class SessionSignals(QObject):
     status = Signal(int, str)
     device_state = Signal(int, str)
+    segment_started = Signal(int, str)
     source = Signal(int, str, str, bool)
     discard_source = Signal(int, str)
     result = Signal(int, str, str, str)
@@ -43,10 +36,11 @@ class InterpreterSettings:
 
 
 class TranslationSession:
-    MAX_AUDIO_AGE = 18.0
     DRAFT_TIMEOUT = 3.0
     AUDIO_RETRY_INITIAL = 0.5
     AUDIO_RETRY_MAX = 4.0
+    AUDIO_QUEUE_LIMIT = 32
+    TEXT_QUEUE_LIMIT = 64
 
     def __init__(
         self,
@@ -74,11 +68,18 @@ class TranslationSession:
         self.chunk_seconds = chunk_seconds
         self.signals = signals
         self._stopping = threading.Event()
-        self._pending: queue.Queue[tuple[float, str, bytes | str]] = queue.Queue(maxsize=4 if realtime else 2)
+        self._audio_jobs: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=self.AUDIO_QUEUE_LIMIT)
+        self._text_jobs: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=self.TEXT_QUEUE_LIMIT)
+        self._text_lock = threading.Lock()
+        self._pending_translations: dict[str, str] = {}
+        self._recovery = (
+            ContextRecovery() if translator is not None and translator.asr_format == "deepseek"
+            and realtime is None and interpretation is None else None
+        )
         self._error = ""
+        self._overload = ""
         self._sequence = 0
         self._two_pass = deepseek_two_pass
-        self._confirmed: queue.Queue[tuple[float, str, str]] = queue.Queue(maxsize=4)
         self._draft_queue: queue.Queue[tuple[float, str, bytes]] = queue.Queue(maxsize=1)
         self._draft_lock = threading.Lock()
         self._drafts: dict[str, bool] = {}
@@ -106,16 +107,23 @@ class TranslationSession:
 
     def start(self) -> None:
         if self._interpreter is None:
-            threading.Thread(target=self._translate, name="caption-translation", daemon=True).start()
+            for index in range(2):
+                if self._realtime is None:
+                    threading.Thread(target=self._recognize_final_audio, name=f"caption-asr-{index + 1}", daemon=True).start()
+                if self.translator.direct is None:
+                    threading.Thread(target=self._translate, name=f"caption-translation-{index + 1}", daemon=True).start()
         if self._two_pass:
             threading.Thread(target=self._recognize_drafts, name="caption-draft", daemon=True).start()
-            threading.Thread(target=self._recognize_final_audio, name="caption-final-asr", daemon=True).start()
+        if self._recovery is not None:
+            threading.Thread(target=self._recover_context, name="caption-recovery", daemon=True).start()
         threading.Thread(target=self._capture, name="caption-capture", daemon=True).start()
         if self._realtime is not None or self._interpreter is not None:
             threading.Thread(target=self._recognize, name="caption-realtime", daemon=True).start()
 
     def stop(self) -> None:
         self._stopping.set()
+        if self._recovery is not None:
+            self._recovery.wake()
 
     def _new_audio_key(self) -> str:
         self._sequence += 1
@@ -124,7 +132,17 @@ class TranslationSession:
     def _enqueue_audio(self, wav: bytes) -> None:
         key = self._capture_draft_key or self._new_audio_key()
         self._capture_draft_key = None
-        self._enqueue(key, wav)
+        if self._stopping.is_set():
+            return
+        if self._audio_jobs.full():
+            self._retire_draft(key, discard=True)
+            self._report_overload("语音识别积压过多，已跳过新片段。已排队的语音仍会继续处理。")
+            return
+        # Capture is the only producer here. Reserve the original order before an ASR worker can finish the clip.
+        self.signals.segment_started.emit(self.generation, key)
+        if self._recovery is not None:
+            self._recovery.note(key, wav)
+        self._audio_jobs.put_nowait((key, wav))
 
     def _enqueue_draft(self, wav: bytes) -> None:
         # Capture emits preview and final callbacks in order on the same worker.
@@ -135,7 +153,11 @@ class TranslationSession:
         with self._draft_lock:
             self._latest_draft_key = key
             self._drafts[key] = False
-            _keep_latest(self._draft_queue, (time.monotonic(), key, wav))
+            try:
+                self._draft_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._draft_queue.put_nowait((time.monotonic(), key, wav))
 
     def _discard_capture_draft(self) -> None:
         key = self._capture_draft_key
@@ -185,12 +207,24 @@ class TranslationSession:
                     self._drafts[key] = True
                     self.signals.source.emit(self.generation, key, source, False)
 
-    def _enqueue(self, key: str, payload: bytes | str) -> None:
+    def _enqueue_translation(self, key: str, original: str, *, publish: bool = False) -> None:
         if self._stopping.is_set():
             return
-        dropped = _keep_latest(self._pending, (time.monotonic(), key, payload))
-        if dropped is not None:
-            self._retire_draft(dropped[1], discard=True)
+        with self._text_lock:
+            if publish:
+                self.signals.source.emit(self.generation, key, original, True)
+            try:
+                self._text_jobs.put_nowait((key, original))
+            except queue.Full:
+                self._pending_translations.pop(key, None)
+            else:
+                self._pending_translations[key] = original
+                return
+        self._report_overload("字幕翻译积压过多，已跳过新句的翻译。已识别原文仍会保留。")
+
+    def _report_overload(self, warning: str) -> None:
+        self._overload = warning
+        self._report_status(warning)
 
     def _capture(self) -> None:
         try:
@@ -238,6 +272,8 @@ class TranslationSession:
             options.update(on_stream_frame=self._realtime.feed, on_stream_commit=self._realtime.commit)
         elif self._two_pass:
             options.update(on_preview_chunk=self._enqueue_draft, on_preview_discard=self._discard_capture_draft)
+        if self._recovery is not None:
+            options.update(on_context_frame=self._recovery.feed, on_context_gap=self._recovery.reset_audio)
         capture_audio(
             device.index, on_chunk, self._stopping,
             threshold=self.threshold, max_chunk_seconds=self.chunk_seconds, **options,
@@ -323,7 +359,7 @@ class TranslationSession:
     def _realtime_complete(self, key: str, original: str) -> None:
         if not self._stopping.is_set():
             self.signals.source.emit(self.generation, key, original, True)
-            self._enqueue(key, original)
+            self._enqueue_translation(key, original)
 
     def _stream_status(self, error: str) -> None:
         if not error:
@@ -332,91 +368,118 @@ class TranslationSession:
 
     def _report_status(self, error: str) -> None:
         if not self._stopping.is_set() and not self._capture_reconnecting.is_set():
-            self.signals.status.emit(self.generation, error)
+            self.signals.status.emit(self.generation, error or self._overload)
 
-    def _handle_provider_error(self, error: ProviderError) -> bool:
-        if self._stopping.is_set():
-            return False
-        if error.status in _PERMANENT_HTTP_ERRORS:
-            self._fail(str(error))
-            return False
-        self._report_status(str(error))
-        return not self._stopping.wait(4 if error.status == 429 else 2)
+    def _request(
+        self, operation: Callable[[], _ProviderResult], stage: str,
+    ) -> _ProviderResult | None:
+        for attempt in range(2):
+            if self._stopping.is_set():
+                return None
+            try:
+                return operation()
+            except ProviderError as error:
+                if error.status in _PERMANENT_HTTP_ERRORS:
+                    self._fail(str(error))
+                    return None
+                if attempt or error.status not in _RETRYABLE_HTTP_ERRORS:
+                    self._report_status(f"当前一句{stage}失败。{error}")
+                    return None
+                self._report_status(f"当前一句{stage}正在重试。{error}")
+                if self._stopping.wait(2.0 if error.status == 429 else 0.4):
+                    return None
+            except Exception:
+                self._fail(f"{stage}服务返回了无法处理的结果。请检查 API 配置后重试。")
+                return None
+        return None
 
     def _fail(self, message: str) -> None:
         if not self._stopping.is_set():
             self._error = message
             self.stop()
 
-    def _audio_expired(self, received: float) -> bool:
-        return time.monotonic() - received > self.MAX_AUDIO_AGE
-
     def _recognize_final_audio(self) -> None:
         while not self._stopping.is_set():
             try:
-                received, key, wav = self._pending.get(timeout=0.15)
+                key, wav = self._audio_jobs.get(timeout=0.15)
             except queue.Empty:
                 continue
-            if self._stopping.is_set() or self._audio_expired(received):
-                self._retire_draft(key, discard=True)
-                continue
-            assert isinstance(wav, bytes)
-            try:
-                source = self.translator.transcribe_audio(wav, cancelled=self._stopping.is_set)
-            except ProviderError as error:
-                self._retire_draft(key, discard=True)
-                if not self._handle_provider_error(error):
-                    break
-            except Exception:
-                self._retire_draft(key, discard=True)
-                self._fail("语音识别服务返回了无法处理的结果。请检查 API 配置后重试。")
-                break
-            else:
-                if source and self._publish_source(received, key, source, True):
-                    _keep_latest(self._confirmed, (received, key, source))
-                else:
-                    self._retire_draft(key, discard=True)
+            def provisional(original: str) -> None:
+                if original and not self._stopping.is_set():
+                    self.signals.source.emit(self.generation, key, original, False)
 
-    def _translate(self) -> None:
-        pending = self._confirmed if self._two_pass else self._pending
-        while not self._stopping.is_set():
-            try:
-                received, key, payload = pending.get(timeout=0.15)
-            except queue.Empty:
-                continue
-            if self._stopping.is_set() or self._audio_expired(received):
-                continue
-
-            try:
-                if isinstance(payload, str):
-                    translated = TranslationResult(payload, self.translator.translate_text(payload))
-                else:
-                    translated = self.translator.translate(
-                        payload, cancelled=self._stopping.is_set,
-                        on_source=lambda text: self._publish_source(received, key, text, False),
-                        on_source_final=lambda text: self._publish_source(received, key, text, True),
-                    )
-            except ProviderError as error:
-                if not self._handle_provider_error(error):
-                    break
-                continue
-            except Exception:
-                self._fail("翻译服务返回了无法处理的结果。请检查 API 配置后重试。")
-                break
-
+            result = self._request(
+                lambda: self.translator.recognize_audio(wav, cancelled=self._stopping.is_set, on_source=provisional),
+                "语音识别",
+            )
+            self._retire_draft(key)
             if self._stopping.is_set():
-                break
-            self._report_status("")
-            if translated.translated and not self._audio_expired(received):
-                self.signals.result.emit(self.generation, key, translated.source, translated.translated)
-
-    def _publish_source(self, received: float, key: str, original: str, final: bool) -> bool:
-        timely = not self._stopping.is_set() and not self._audio_expired(received)
-        if final:
-            self._retire_draft(key, discard=not timely)
-        if timely:
-            if final and not original:
+                return
+            if result is None or not result.source:
                 self.signals.discard_source.emit(self.generation, key)
             else:
-                self.signals.source.emit(self.generation, key, original, final)
-        return timely
+                self.signals.source.emit(self.generation, key, result.source, True)
+            if result is not None and result.translated:
+                self.signals.result.emit(self.generation, key, result.source, result.translated)
+            elif result is not None and result.source and self.translator.direct is None:
+                self._enqueue_translation(key, result.source)
+            if result is not None:
+                self._report_status("")
+            if self._recovery is not None:
+                self._recovery.complete(key, result.source if result else "")
+
+    def _recover_context(self) -> None:
+        while (request := self._recovery.take(self._stopping)) is not None:
+            source = self._transcribe_context(request.wav)
+            if source is None or self._stopping.is_set():
+                continue
+            correction, recovered = reconcile(request, source)
+            if not recovered and request.extended_wav:
+                wider = self._transcribe_context(request.extended_wav)
+                if wider is not None and not self._stopping.is_set():
+                    recovered = new_after_context(request, wider)
+                    if not recovered and request.alternate_wav:
+                        alternate = self._transcribe_context(request.alternate_wav)
+                        recovered = new_after_context(request, alternate or "")
+            if correction and request.anchor_key is not None:
+                self._enqueue_translation(request.anchor_key, correction, publish=True)
+            for index, original in enumerate(recovered, start=1):
+                key = f"{request.key}.recovered.{index}"
+                self.signals.segment_started.emit(self.generation, key)
+                self._enqueue_translation(key, original, publish=True)
+            self._recovery.remember(request, tuple(filter(None, (correction, *recovered))))
+
+    def _transcribe_context(self, wav: bytes) -> str | None:
+        for attempt in range(2):
+            if self._stopping.is_set():
+                break
+            try:
+                return self.translator.transcribe_audio(wav, cancelled=self._stopping.is_set)
+            except ProviderError as error:
+                if error.status == 429:
+                    self._stopping.wait(4.0)
+                    break
+                if attempt or error.status not in _RETRYABLE_HTTP_ERRORS or self._stopping.wait(0.4):
+                    break
+        return None
+
+    def _translate(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                key, original = self._text_jobs.get(timeout=0.15)
+            except queue.Empty:
+                continue
+            with self._text_lock:
+                if self._pending_translations.get(key) != original:
+                    continue
+            translated = self._request(
+                lambda: self.translator.translate_text(original, cancelled=self._stopping.is_set), "文字翻译",
+            )
+            with self._text_lock:
+                if self._pending_translations.get(key) != original:
+                    continue
+                del self._pending_translations[key]
+                if not self._stopping.is_set() and translated:
+                    self.signals.result.emit(self.generation, key, original, translated)
+            if not self._stopping.is_set() and translated:
+                self._report_status("")

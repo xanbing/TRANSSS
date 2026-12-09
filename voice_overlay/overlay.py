@@ -212,6 +212,15 @@ class SubtitleOverlay(QWidget):
         self._status.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self._status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._status.setStyleSheet("QLabel {color: white; background: #202020; padding: 4px 8px;}")
+        self._microphone = QLabel("", None, flags)
+        self._microphone.setWindowTitle("TRANSSS · 麦克风")
+        self._microphone.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._microphone.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._microphone.setTextFormat(Qt.TextFormat.PlainText)
+        self._microphone.setWordWrap(True)
+        self._microphone.setStyleSheet("QLabel {color: #fff5c9; background: #242424; padding: 6px 10px; font-size: 20px;}")
+        self._microphone_timeout = QTimer(self, singleShot=True, interval=12_000)
+        self._microphone_timeout.timeout.connect(self._microphone.hide)
         if isinstance(position, dict):
             name = position.get("screen")
             x, bottom = position.get("x"), position.get("bottom")
@@ -237,6 +246,34 @@ class SubtitleOverlay(QWidget):
         if self._enabled:
             self._status.adjustSize()
             self._keep_above()
+
+    def set_microphone_caption(self, text: str, finished: bool) -> None:
+        self._microphone_timeout.stop()
+        if not text:
+            self._microphone.hide()
+            return
+        self._microphone.setText(f"我的麦克风 · {text[:800]}")
+        self._position_microphone()
+        self._microphone.show()
+        self._keep_above()
+        self._maintenance.start()
+        if finished:
+            self._microphone_timeout.start()
+
+    def _position_microphone(self) -> None:
+        screen = self._screen_for_overlay()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        self._microphone.setFixedWidth(min(820, max(1, area.width() - 24)))
+        self._microphone.adjustSize()
+        below = self.geometry().bottom() + 8
+        bottom = area.bottom() - self._microphone.height() - 20
+        y = below if self.isVisible() and below <= bottom else bottom
+        if self.isVisible() and below > bottom:
+            y = max(area.top() + 48, self.y() - self._microphone.height() - 8)
+        x = area.center().x() - self._microphone.width() // 2
+        self._microphone.move(x, max(area.top(), y))
 
     def set_moving(self, moving: bool) -> None:
         if moving == self._moving:
@@ -319,17 +356,21 @@ class SubtitleOverlay(QWidget):
         else:
             self.hide()
             self._status.hide()
-            self._maintenance.stop()
+            if not self._microphone.isVisible():
+                self._maintenance.stop()
+        if self._microphone.isVisible():
+            self._position_microphone()
 
     def _keep_above(self) -> None:
-        if not self._enabled:
+        if not self._enabled and not self._microphone.isVisible():
+            self._maintenance.stop()
             return
         screen = self._screen_for_overlay()
         if screen is not None and screen.availableGeometry() != self._screen_area:
             self._render()
             return
         if self._topmost is not None:
-            for window in (self, self._status):
+            for window in (self, self._status, self._microphone):
                 if window.isVisible():
                     self._topmost(int(window.winId()), _TOPMOST, 0, 0, 0, 0, _KEEP_GEOMETRY_WITHOUT_ACTIVATION)
 
@@ -386,6 +427,8 @@ class SubtitleOverlay(QWidget):
     def closeEvent(self, event) -> None:
         self._maintenance.stop()
         self._status.close()
+        self._microphone_timeout.stop()
+        self._microphone.close()
         super().closeEvent(event)
 
 
@@ -393,24 +436,24 @@ class SubtitleHotkey(QAbstractNativeEventFilter):
     ID = 0x4920
     WM_HOTKEY = 0x0312
 
-    def __init__(self, callback) -> None:
+    def __init__(self, callback, *, identifier: int = ID, key: int = ord("S"), modifiers: int = 0x0003) -> None:
         super().__init__()
         self._callback = callback
-        modifiers = 0x0001 | 0x0002 | 0x4000  # Alt, Ctrl, and no key repeat
-        self.registered = bool(ctypes.windll.user32.RegisterHotKey(None, self.ID, modifiers, ord("S")))
+        self._identifier = identifier
+        self.registered = bool(ctypes.windll.user32.RegisterHotKey(None, identifier, modifiers | 0x4000, key))
         if self.registered:
             QApplication.instance().installNativeEventFilter(self)
 
     def nativeEventFilter(self, event_type, message):
         if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             record = wintypes.MSG.from_address(int(message))
-            if record.message == self.WM_HOTKEY and record.wParam == self.ID:
+            if record.message == self.WM_HOTKEY and record.wParam == self._identifier:
                 self._callback()
                 return True, 0
         return False, 0
 
     def release(self) -> None:
         if self.registered:
-            ctypes.windll.user32.UnregisterHotKey(None, self.ID)
+            ctypes.windll.user32.UnregisterHotKey(None, self._identifier)
             QApplication.instance().removeNativeEventFilter(self)
             self.registered = False

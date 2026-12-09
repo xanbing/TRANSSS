@@ -12,7 +12,7 @@ def main() -> int:
 
     application = QApplication(sys.argv)
     application.setApplicationName("TRANSSS")
-    application.setApplicationVersion("1.7")
+    application.setApplicationVersion("1.9.1")
     window = MainWindow()
     window.show()
     return application.exec()
